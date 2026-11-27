@@ -7,6 +7,10 @@ on:
         description: Full SHA matching the approved private source commit
         required: true
         type: string
+      package_run_id:
+        description: Successful run ID to verify the same encrypted package without rebuilding
+        required: false
+        type: string
       runtime_acceptance:
         description: Activate the app with the dedicated test codes and verify saving and restart
         required: true
@@ -15,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: macos-empty-bank
@@ -29,7 +34,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'Pingqinghe/Maomao-Tiku-Releases' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Pingqinghe/Maomao-Tiku-Releases' && github.ref == 'refs/heads/main' && inputs.package_run_id == ''
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -129,6 +134,9 @@ jobs:
 
   verify:
     needs: build
+    if: >-
+      ${{ !cancelled() && github.repository == 'Pingqinghe/Maomao-Tiku-Releases' && github.ref == 'refs/heads/main' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.package_run_id != '')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -142,6 +150,27 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
+      - name: Check source and reused run
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          APPROVED_COMMIT: ${{ vars.APPROVED_SOURCE_COMMIT }}
+          PACKAGE_RUN_ID: ${{ inputs.package_run_id }}
+          GH_TOKEN: ${{ github.token }}
+          TEST_CODE: ${{ inputs.runtime_acceptance && secrets[matrix.activation_secret] || '' }}
+          RUNTIME_ACCEPTANCE: ${{ inputs.runtime_acceptance }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$SOURCE_COMMIT" == "$APPROVED_COMMIT" ]]
+          if [[ "$RUNTIME_ACCEPTANCE" == true && ! "$TEST_CODE" =~ ^[A-Z0-9-]{1,64}$ ]]; then
+            echo "::error::Runtime acceptance requires a test code for this architecture."
+            exit 1
+          fi
+          if [[ -n "$PACKAGE_RUN_ID" ]]; then
+            [[ "$PACKAGE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN_ID" \
+              --jq '. | select(.event == "workflow_dispatch" and .head_branch == "main" and .path == ".github/workflows/macos-empty-bank.yml" and .conclusion == "success") | .id' \
+              | grep -qx "$PACKAGE_RUN_ID"
+          fi
       - name: Check out the approved private verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,6 +187,8 @@ jobs:
         with:
           name: macos-empty-bank-encrypted
           path: ${{ runner.temp }}/encrypted
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.package_run_id || github.run_id }}
       - name: Decrypt and run the private verifier
         id: acceptance
         working-directory: source
