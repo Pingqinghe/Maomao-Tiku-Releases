@@ -1,0 +1,146 @@
+name: Package Mac static trial 12.1
+
+on:
+  push:
+    branches: ['codex/trial-macos-12.1']
+    paths:
+      - '.github/workflows/macos-static-trial.yml'
+      - 'trial-transfer/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-static-trial-12.1
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'Pingqinghe/Maomao-Tiku-Releases' && github.ref == 'refs/heads/codex/trial-macos-12.1'
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify encrypted trial runtime
+        env:
+          TRIAL_KEY: ${{ secrets.TRIAL_MAC_TRANSFER_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TRIAL_KEY" =~ ^[a-f0-9]{64}$ ]]
+          input="$RUNNER_TEMP/trial-runtime.zip"
+          hash="$(cat trial-transfer/payload.sha256)"
+          [[ "$hash" =~ ^[a-f0-9]{64}$ ]]
+          gpg --batch --no-tty --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --decrypt --output "$input" trial-transfer/payload.zip.gpg <<< "$TRIAL_KEY" 2> /dev/null
+          printf '%s  %s\n' "$hash" "$input" | shasum -a 256 -c --status
+          [[ "$(unzip -Z1 "$input" | LC_ALL=C sort)" == $'icon.icns\nworkbench.html' ]]
+          unzip -qq "$input" -d "$RUNNER_TEMP/trial-runtime"
+          test -s "$RUNNER_TEMP/trial-runtime/icon.icns"
+          test -s "$RUNNER_TEMP/trial-runtime/workbench.html"
+          grep -Fq "connect-src 'none'" "$RUNNER_TEMP/trial-runtime/workbench.html"
+          if grep -Fq 'sourceMappingURL=' "$RUNNER_TEMP/trial-runtime/workbench.html"; then
+            exit 1
+          fi
+
+      - name: Assemble and verify the universal launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/Maomao-Tiku-Trial-12.1-macOS-universal.zip"
+          app="$RUNNER_TEMP/猫猫题库 12.1 试用.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "$RUNNER_TEMP/trial-runtime/"{workbench.html,icon.icns} "$app/Contents/Resources/"
+          cat > "$RUNNER_TEMP/start-local-workbench.c" <<'C'
+          #include <libproc.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+
+          int main(int argc, char **argv) {
+              char executable[PROC_PIDPATHINFO_MAXSIZE];
+              char document[PROC_PIDPATHINFO_MAXSIZE];
+              if (proc_pidpath(getpid(), executable, sizeof(executable)) <= 0) return 1;
+              char *name = strrchr(executable, '/');
+              if (name == NULL) return 1;
+              *name = '\0';
+              char *macos = strrchr(executable, '/');
+              if (macos == NULL) return 1;
+              *macos = '\0';
+              int length = snprintf(document, sizeof(document), "%s/Resources/workbench.html", executable);
+              if (length < 0 || (size_t)length >= sizeof(document) || access(document, R_OK) != 0) return 1;
+              if (argc == 2 && strcmp(argv[1], "--verify") == 0) return 0;
+              char *const arguments[] = { "/usr/bin/open", document, NULL };
+              return execv(arguments[0], arguments) == -1 ? 1 : 0;
+          }
+          C
+          xcrun clang -Os -Wall -Wextra -Werror -arch arm64 -arch x86_64 -mmacosx-version-min=13.5 \
+            "$RUNNER_TEMP/start-local-workbench.c" -o "$app/Contents/MacOS/local-workbench"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleDisplayName</key><string>猫猫题库 12.1 试用</string>
+            <key>CFBundleName</key><string>猫猫题库 12.1 试用</string>
+            <key>CFBundleExecutable</key><string>local-workbench</string>
+            <key>CFBundleIdentifier</key><string>com.maomaotiku.trial.2026-12-1</string>
+            <key>CFBundleShortVersionString</key><string>12.1</string>
+            <key>CFBundleVersion</key><string>2026.12.1</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>LSMinimumSystemVersion</key><string>13.5</string>
+          </dict></plist>
+          PLIST
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - --timestamp=none "$app"
+          codesign --verify --strict "$app"
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/local-workbench"
+          "$app/Contents/MacOS/local-workbench" --verify
+          cmp -s "$app/Contents/Resources/workbench.html" "$RUNNER_TEMP/trial-runtime/workbench.html"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+          ditto -x -k "$archive" "$RUNNER_TEMP/unpacked"
+          extracted="$RUNNER_TEMP/unpacked/猫猫题库 12.1 试用.app"
+          codesign --verify --strict "$extracted"
+          lipo -verify_arch arm64 x86_64 "$extracted/Contents/MacOS/local-workbench"
+          "$extracted/Contents/MacOS/local-workbench" --verify
+          cmp -s "$extracted/Contents/Resources/workbench.html" "$RUNNER_TEMP/trial-runtime/workbench.html"
+          shasum -a 256 "$archive" | awk '{print $1}' > "$RUNNER_TEMP/macos-trial.sha256"
+
+      - name: Open the packaged workbench in Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          test -x "$chrome"
+          resource="$RUNNER_TEMP/unpacked/猫猫题库 12.1 试用.app/Contents/Resources/workbench.html"
+          for section in bank review collection layout; do
+            url="$(node -p 'require("node:url").pathToFileURL(process.argv[1]).href' "$resource")#$section"
+            "$chrome" --headless --no-first-run --no-default-browser-check --disable-background-networking \
+              --disable-component-update --user-data-dir="$RUNNER_TEMP/trial-chrome-$section" \
+              --virtual-time-budget=2000 --dump-dom "$url" > "$RUNNER_TEMP/trial-$section.html" 2> /dev/null
+          done
+          grep -Fq '选择第 5 题' "$RUNNER_TEMP/trial-bank.html"
+          grep -Fq '第 5 题 · 解三角形' "$RUNNER_TEMP/trial-review.html"
+          grep -Fq '打开 高中数学课堂练习' "$RUNNER_TEMP/trial-collection.html"
+          grep -Eq 'A4 · [1-9][0-9]* 页' "$RUNNER_TEMP/trial-layout.html"
+          printf '%s\n' 'Opened all four pages from the packaged local entry.'
+
+      - name: Encrypt the Mac package for return
+        env:
+          TRIAL_KEY: ${{ secrets.TRIAL_MAC_TRANSFER_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/Maomao-Tiku-Trial-12.1-macOS-universal.zip"
+          gpg --batch --no-tty --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            --output "$RUNNER_TEMP/macos-trial.zip.gpg" "$archive" <<< "$TRIAL_KEY" 2> /dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: maomao-trial-12.1-mac-encrypted
+          path: |
+            ${{ runner.temp }}/macos-trial.zip.gpg
+            ${{ runner.temp }}/macos-trial.sha256
+          retention-days: 1
+          if-no-files-found: error
