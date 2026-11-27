@@ -96,14 +96,14 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --strict "$app"
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/local-workbench"
+          lipo "$app/Contents/MacOS/local-workbench" -verify_arch arm64 x86_64
           "$app/Contents/MacOS/local-workbench" --verify
           cmp -s "$app/Contents/Resources/workbench.html" "$RUNNER_TEMP/trial-runtime/workbench.html"
           ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
           ditto -x -k "$archive" "$RUNNER_TEMP/unpacked"
           extracted="$RUNNER_TEMP/unpacked/猫猫题库 12.1 试用.app"
           codesign --verify --strict "$extracted"
-          lipo -verify_arch arm64 x86_64 "$extracted/Contents/MacOS/local-workbench"
+          lipo "$extracted/Contents/MacOS/local-workbench" -verify_arch arm64 x86_64
           "$extracted/Contents/MacOS/local-workbench" --verify
           cmp -s "$extracted/Contents/Resources/workbench.html" "$RUNNER_TEMP/trial-runtime/workbench.html"
           shasum -a 256 "$archive" | awk '{print $1}' > "$RUNNER_TEMP/macos-trial.sha256"
