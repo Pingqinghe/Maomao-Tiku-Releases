@@ -17,7 +17,7 @@ concurrency:
 jobs:
   package:
     if: github.repository == 'Pingqinghe/Maomao-Tiku-Releases' && github.ref == 'refs/heads/codex/trial-macos-12.1'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -34,7 +34,7 @@ jobs:
           hash="$(cat trial-transfer/payload.sha256)"
           [[ "$hash" =~ ^[a-f0-9]{64}$ ]]
           gpg --batch --no-tty --yes --pinentry-mode loopback --passphrase-fd 0 \
-            --decrypt --output "$input" trial-transfer/payload.zip.gpg <<< "$TRIAL_KEY" 2> /dev/null
+            --decrypt --output "$input" trial-transfer/payload.zip.gpg <<< "$TRIAL_KEY" || { echo "::error::Unable to decrypt the staged runtime."; exit 2; }
           printf '%s  %s\n' "$hash" "$input" | shasum -a 256 -c --status
           [[ "$(unzip -Z1 "$input" | LC_ALL=C sort)" == $'icon.icns\nworkbench.html' ]]
           unzip -qq "$input" -d "$RUNNER_TEMP/trial-runtime"
