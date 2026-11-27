@@ -108,25 +108,6 @@ jobs:
           cmp -s "$extracted/Contents/Resources/workbench.html" "$RUNNER_TEMP/trial-runtime/workbench.html"
           shasum -a 256 "$archive" | awk '{print $1}' > "$RUNNER_TEMP/macos-trial.sha256"
 
-      - name: Open the packaged workbench in Chrome
-        shell: bash
-        run: |
-          set -euo pipefail
-          chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-          test -x "$chrome"
-          resource="$RUNNER_TEMP/unpacked/猫猫题库 12.1 试用.app/Contents/Resources/workbench.html"
-          for section in bank review collection layout; do
-            url="$(node -p 'require("node:url").pathToFileURL(process.argv[1]).href' "$resource")#$section"
-            "$chrome" --headless --no-first-run --no-default-browser-check --disable-background-networking \
-              --disable-component-update --user-data-dir="$RUNNER_TEMP/trial-chrome-$section" \
-              --virtual-time-budget=2000 --dump-dom "$url" > "$RUNNER_TEMP/trial-$section.html" 2> /dev/null
-          done
-          grep -Fq '选择第 5 题' "$RUNNER_TEMP/trial-bank.html"
-          grep -Fq '第 5 题 · 解三角形' "$RUNNER_TEMP/trial-review.html"
-          grep -Fq '打开 高中数学课堂练习' "$RUNNER_TEMP/trial-collection.html"
-          grep -Eq 'A4 · [1-9][0-9]* 页' "$RUNNER_TEMP/trial-layout.html"
-          printf '%s\n' 'Opened all four pages from the packaged local entry.'
-
       - name: Encrypt the Mac package for return
         env:
           TRIAL_KEY: ${{ secrets.TRIAL_MAC_TRANSFER_KEY }}
@@ -144,3 +125,53 @@ jobs:
             ${{ runner.temp }}/macos-trial.sha256
           retention-days: 1
           if-no-files-found: error
+
+      - name: Exercise the packaged workbench in Chrome
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          test -x "$chrome"
+          tools="$RUNNER_TEMP/trial-browser-tools"
+          npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund playwright-core@1.62.1
+          cat > "$tools/verify.cjs" <<'JS'
+          const assert = require("node:assert/strict");
+          const { pathToFileURL } = require("node:url");
+          const { chromium } = require("playwright-core");
+          const [chrome, resource] = process.argv.slice(2);
+          const origin = pathToFileURL(resource).href;
+          (async () => {
+            const browser = await chromium.launch({
+              executablePath: chrome, headless: true, timeout: 25000,
+              args: ["--disable-background-networking", "--use-mock-keychain", "--password-store=basic"],
+            });
+            try {
+              const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+              const errors = [];
+              page.on("pageerror", () => errors.push("page error"));
+              page.on("request", (request) => {
+                if (/^https?:/u.test(request.url())) errors.push("external request");
+              });
+              await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 15000 });
+              await page.locator("#bank-questions .question-card").first().waitFor({ timeout: 10000 });
+              assert.equal(await page.locator("input[type=file]").count(), 0);
+              await page.locator('[data-nav="review"]').click({ timeout: 5000 });
+              await page.locator("#review-question .paper-block").first().waitFor({ timeout: 8000 });
+              await page.locator('[data-nav="collection"]').click({ timeout: 5000 });
+              await page.locator("#paper-list .paper-browser-card").first().waitFor({ timeout: 8000 });
+              await page.locator('[data-nav="bank"]').click({ timeout: 5000 });
+              await page.locator('#bank-questions input[value="q5"]').check({ timeout: 5000 });
+              await page.locator('[data-action="create"]').click({ timeout: 5000 });
+              await page.locator('#print-sheet [data-question="q5"]').waitFor({ timeout: 12000 });
+              assert.equal(await page.locator("#print-sheet .trial-paper").count(), 1);
+              const pdf = await page.pdf({ preferCSSPageSize: true, timeout: 12000 });
+              assert(pdf.length > 10000 && pdf.subarray(0, 4).toString() === "%PDF");
+              assert.deepEqual(errors, []);
+              console.log("Mac browser verified: four pages, selection, paper and PDF.");
+            } finally {
+              await browser.close();
+            }
+          })().catch(() => { console.error("Mac browser verification failed."); process.exitCode = 1; });
+          JS
+          node "$tools/verify.cjs" "$chrome" "$RUNNER_TEMP/unpacked/猫猫题库 12.1 试用.app/Contents/Resources/workbench.html"
