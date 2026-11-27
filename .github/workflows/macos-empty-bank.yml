@@ -1,0 +1,231 @@
+name: Build and verify Mac empty-bank package
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Full SHA matching the approved private source commit
+        required: true
+        type: string
+      runtime_acceptance:
+        description: Activate the app with the dedicated test codes and verify saving and restart
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-empty-bank
+  cancel-in-progress: false
+
+env:
+  EXAM_FACTORY_LICENSE_ENDPOINT: ${{ vars.EXAM_FACTORY_LICENSE_ENDPOINT }}
+  EXAM_FACTORY_LICENSE_PUBLIC_KEY: ${{ vars.EXAM_FACTORY_LICENSE_PUBLIC_KEY }}
+  EXAM_FACTORY_UPDATE_FEED_URL: ${{ vars.EXAM_FACTORY_UPDATE_FEED_URL }}
+  EXAM_FACTORY_UPDATE_PUBLIC_KEY: ${{ vars.EXAM_FACTORY_UPDATE_PUBLIC_KEY }}
+  EXAM_FACTORY_SERVICE_MIRRORS: ${{ vars.EXAM_FACTORY_SERVICE_MIRRORS }}
+
+jobs:
+  build:
+    if: github.repository == 'Pingqinghe/Maomao-Tiku-Releases' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.5'
+    steps:
+      - name: Check approved commit and validation inputs
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          APPROVED_COMMIT: ${{ vars.APPROVED_SOURCE_COMMIT }}
+          PACKAGE_KEY: ${{ secrets.MACOS_PACKAGE_KEY }}
+          ARM_TEST_CODE: ${{ inputs.runtime_acceptance && secrets.MACOS_ARM64_ACCEPTANCE_ACTIVATION_CODE || '' }}
+          INTEL_TEST_CODE: ${{ inputs.runtime_acceptance && secrets.MACOS_X64_ACCEPTANCE_ACTIVATION_CODE || '' }}
+          RUNTIME_ACCEPTANCE: ${{ inputs.runtime_acceptance }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$SOURCE_COMMIT" == "$APPROVED_COMMIT" ]] || {
+            echo "::error::The source commit must match APPROVED_SOURCE_COMMIT."
+            exit 1
+          }
+          [[ "$PACKAGE_KEY" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::MACOS_PACKAGE_KEY must contain 32 random bytes encoded as lowercase hexadecimal."
+            exit 1
+          }
+          if [[ "$RUNTIME_ACCEPTANCE" == true ]]; then
+            [[ "$ARM_TEST_CODE" =~ ^[A-Z0-9-]{1,64}$ && "$INTEL_TEST_CODE" =~ ^[A-Z0-9-]{1,64}$ && "$ARM_TEST_CODE" != "$INTEL_TEST_CODE" ]] || {
+              echo "::error::Runtime acceptance requires a separate test code for each architecture."
+              exit 1
+            }
+          fi
+      - name: Check out the approved private source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Pingqinghe/Exam_factory
+          ref: ${{ inputs.source_commit }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.14.0'
+          package-manager-cache: false
+      - name: Install build tools
+        working-directory: source
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build and encrypt the universal empty-bank package
+        id: package
+        working-directory: source
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          PACKAGE_KEY: ${{ secrets.MACOS_PACKAGE_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          if ! npm run release:macos -- --public-download > "$RUNNER_TEMP/package.log" 2>&1; then
+            echo "::error::The private source failed to build. See the encrypted diagnostic artifact."
+            exit 1
+          fi
+          output=$(node -e 'process.argv.push("--public-download"); process.stdout.write(require("./desktop-tauri/build-macos.cjs").WORK);')
+          bundle="$RUNNER_TEMP/public-package"
+          mkdir -p "$bundle/empty-bank"
+          shopt -s nullglob
+          archives=("$output"/empty-bank/Jixinglu_macOS_universal-*.zip)
+          [[ "${#archives[@]}" == 1 && -f "${archives[0]}.public.json" ]]
+          cp "$output/build-report.json" "$bundle/build-report.json"
+          cp "${archives[0]}" "${archives[0]}.public.json" "$bundle/empty-bank/"
+          tar -cf "$RUNNER_TEMP/empty-bank.tar" -C "$bundle" .
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --compress-algo none \
+            --output "$RUNNER_TEMP/empty-bank.tar.gpg" "$RUNNER_TEMP/empty-bank.tar" <<< "$PACKAGE_KEY"
+      - name: Retain encrypted build diagnostics on failure
+        if: failure() && steps.package.outcome == 'failure'
+        env:
+          PACKAGE_KEY: ${{ secrets.MACOS_PACKAGE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/package.log" ]]; then
+            gpg --batch --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --compress-algo none \
+              --output "$RUNNER_TEMP/package.log.gpg" "$RUNNER_TEMP/package.log" <<< "$PACKAGE_KEY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-empty-bank-encrypted
+          path: ${{ runner.temp }}/empty-bank.tar.gpg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.package.outcome == 'failure'
+        with:
+          name: macos-build-diagnostics-encrypted
+          path: ${{ runner.temp }}/package.log.gpg
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 1
+
+  verify:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            activation_secret: MACOS_ARM64_ACCEPTANCE_ACTIVATION_CODE
+          - runner: macos-15-intel
+            arch: x64
+            activation_secret: MACOS_X64_ACCEPTANCE_ACTIVATION_CODE
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out the approved private verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Pingqinghe/Exam_factory
+          ref: ${{ inputs.source_commit }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.14.0'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-empty-bank-encrypted
+          path: ${{ runner.temp }}/encrypted
+      - name: Decrypt and run the private verifier
+        id: acceptance
+        working-directory: source
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          PACKAGE_KEY: ${{ secrets.MACOS_PACKAGE_KEY }}
+          RUNTIME_ACCEPTANCE: ${{ inputs.runtime_acceptance }}
+          EXAM_FACTORY_ACCEPTANCE_ACTIVATION_CODE: ${{ inputs.runtime_acceptance && secrets[matrix.activation_secret] || '' }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error("Wrong runner architecture")'
+          mkdir "$RUNNER_TEMP/public-package" "$RUNNER_TEMP/acceptance"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 \
+            --output "$RUNNER_TEMP/empty-bank.tar" --decrypt "$RUNNER_TEMP/encrypted/empty-bank.tar.gpg" <<< "$PACKAGE_KEY"
+          tar -xf "$RUNNER_TEMP/empty-bank.tar" -C "$RUNNER_TEMP/public-package"
+          args=(--public-download)
+          if [[ "$RUNTIME_ACCEPTANCE" != true ]]; then
+            args+=(--artifact-only)
+          fi
+          if ! node desktop-tauri/verify-macos-artifacts.cjs --artifact-root="$RUNNER_TEMP/public-package" \
+            --report-root="$RUNNER_TEMP/acceptance" "${args[@]}" > "$RUNNER_TEMP/verification.log" 2>&1; then
+            echo "::error::Mac acceptance failed. See the encrypted diagnostic artifact."
+            exit 1
+          fi
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const summary = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            assert.equal(summary.sourceCommit, process.env.SOURCE_COMMIT);
+            assert.equal(summary.publicDownload, true);
+            assert.equal(summary.results.length, 1);
+            const result = summary.results[0];
+            assert.equal(result.profile, "empty-bank");
+            assert.equal(result.artifactVerified, true);
+            if (process.env.RUNTIME_ACCEPTANCE === "true") {
+              assert.equal(result.runtime, "passed");
+              assert.equal(result.activation, "submitted-on-fresh-launch");
+              assert.deepEqual(result.scenarios, ["fresh"]);
+            } else {
+              assert.equal(result.runtime, "not-run");
+              assert.equal(result.activation, "not-run");
+            }
+            console.log(JSON.stringify({
+              sourceCommit: summary.sourceCommit,
+              architecture: process.arch,
+              sha256: result.sha256,
+              runtime: result.runtime,
+              activation: result.activation
+            }));
+          ' "$RUNNER_TEMP/acceptance/summary-$EXPECTED_ARCH.json" | tee "$GITHUB_STEP_SUMMARY"
+      - name: Retain encrypted acceptance diagnostics on failure
+        if: failure() && steps.acceptance.outcome == 'failure'
+        env:
+          PACKAGE_KEY: ${{ secrets.MACOS_PACKAGE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/verification.log" ]]; then
+            tar -cf "$RUNNER_TEMP/verification.tar" -C "$RUNNER_TEMP" verification.log acceptance
+            gpg --batch --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --compress-algo none \
+              --output "$RUNNER_TEMP/verification.tar.gpg" "$RUNNER_TEMP/verification.tar" <<< "$PACKAGE_KEY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.acceptance.outcome == 'failure'
+        with:
+          name: macos-${{ matrix.arch }}-diagnostics-encrypted
+          path: ${{ runner.temp }}/verification.tar.gpg
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 1
